@@ -101,29 +101,20 @@ ENV LD_LIBRARY_PATH="/usr/local/lib/python3.12/dist-packages/torch/lib:${LD_LIBR
 # - Hunyuan3D-Omni: Contains hy3dshape for Omni shape generation
 WORKDIR /app
 
-# Clone Hunyuan3D-2.1 first (has hy3dpaint for textures)
-# Skip LFS files - models are stored on Network Volume, not in the Docker image
-RUN GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git . && \
-    rm -rf .git
-
-# Clone Hunyuan3D-2 to get hy3dgen (Mini-Fast shape generation)
-RUN git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git /tmp/hy3d2 && \
+# Clone all three repos in a single layer to reduce build time:
+# - Hunyuan3D-2.1 (hy3dpaint for PBR textures) - skip LFS, models on Network Volume
+# - Hunyuan3D-2 (hy3dgen for Mini-Fast shape generation)
+# - Hunyuan3D-Omni (hy3dshape for Omni shape generation, replaces nested hy3dshape from 2.1)
+RUN GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git . && \
+    rm -rf .git && \
+    git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git /tmp/hy3d2 && \
     cp -r /tmp/hy3d2/hy3dgen /app/hy3dgen && \
-    rm -rf /tmp/hy3d2
-
-# Clone Hunyuan3D-Omni to get hy3dshape (Omni shape generation)
-# IMPORTANT: Must remove the nested hy3dshape from Hunyuan3D-2.1 first!
-# Hunyuan3D-2.1 has hy3dshape/hy3dshape/ structure, which would conflict
-RUN git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-Omni.git /tmp/hy3d-omni && \
+    rm -rf /tmp/hy3d2 && \
+    git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-Omni.git /tmp/hy3d-omni && \
     rm -rf /app/hy3dshape && \
     cp -r /tmp/hy3d-omni/hy3dshape /app/hy3dshape && \
-    rm -rf /tmp/hy3d-omni
-
-# VERIFY: Key directories exist
-RUN test -d /app/hy3dgen || (echo "ERROR: hy3dgen not found" && exit 1)
-RUN test -d /app/hy3dshape || (echo "ERROR: hy3dshape not found" && exit 1)
-RUN test -d /app/hy3dpaint || (echo "ERROR: hy3dpaint not found" && exit 1)
-RUN test -f /app/requirements.txt || (echo "ERROR: requirements.txt not found" && exit 1)
+    rm -rf /tmp/hy3d-omni && \
+    test -d /app/hy3dgen && test -d /app/hy3dshape && test -d /app/hy3dpaint && test -f /app/requirements.txt
 
 # =============================================================================
 # STAGE 4a: Install Python 3.11 + bpy in separate venv
@@ -169,13 +160,8 @@ RUN /opt/bpy-env/bin/python -c "import bpy; print(f'bpy {bpy.app.version_string}
 COPY requirements_inference.txt /tmp/requirements_inference.txt
 RUN pip install --no-cache-dir --ignore-installed -r /tmp/requirements_inference.txt
 
-# VERIFY: Key packages installed
-RUN python -c "import transformers; print(f'transformers {transformers.__version__}')"
-RUN python -c "import diffusers; print(f'diffusers {diffusers.__version__}')"
-RUN python -c "import trimesh; print(f'trimesh {trimesh.__version__}')"
-
-# Re-verify PyTorch wasn't overwritten
-RUN python -c "import torch; assert torch.__version__.startswith('2.5'), f'PyTorch was overwritten to {torch.__version__}'"
+# VERIFY: Key packages installed and PyTorch wasn't overwritten
+RUN python -c "import transformers, diffusers, trimesh, torch; assert torch.__version__.startswith('2.5'), f'PyTorch overwritten to {torch.__version__}'; print('Dependencies OK')"
 
 # =============================================================================
 # STAGE 5: Custom rasterizer (pre-built wheel with all CUDA architectures)
@@ -185,8 +171,8 @@ RUN python -c "import torch; assert torch.__version__.startswith('2.5'), f'PyTor
 COPY custom_rasterizer-0.1-cp312-cp312-linux_x86_64.whl /tmp/
 RUN pip install --no-cache-dir /tmp/custom_rasterizer-0.1-cp312-cp312-linux_x86_64.whl
 
-# VERIFY: custom_rasterizer works
-RUN python -c "import custom_rasterizer; print('custom_rasterizer: OK')"
+# VERIFY: custom_rasterizer works (combined with install step above)
+RUN python -c "import custom_rasterizer; print('custom_rasterizer: OK')" && rm /tmp/custom_rasterizer-0.1-cp312-cp312-linux_x86_64.whl
 
 # =============================================================================
 # STAGE 6: mesh_inpaint_processor (pybind11 C++ extension)
@@ -217,9 +203,7 @@ RUN pip uninstall -y numpy && \
     pip install --no-cache-dir numpy==1.26.4
 
 # VERIFY: RunPod SDK, hf_xet, and numpy version
-RUN python -c "import runpod; print(f'runpod {runpod.__version__}')"
-RUN python -c "import hf_xet; print('hf_xet: OK')" || echo "hf_xet not available (optional)"
-RUN python -c "import numpy; assert numpy.__version__.startswith('1.'), f'ERROR: numpy 2.x detected: {numpy.__version__}'; print(f'numpy {numpy.__version__}: OK')"
+RUN python -c "import runpod, numpy; assert numpy.__version__.startswith('1.'), f'numpy 2.x detected: {numpy.__version__}'; print(f'runpod {runpod.__version__}, numpy {numpy.__version__}: OK')"
 
 # =============================================================================
 # STAGE 8: Model paths (models stored on RunPod Network Volume)
@@ -256,66 +240,27 @@ COPY bpy_mesh_ops.py /app/bpy_mesh_ops.py
 # FIX: Replace image_super_utils.py with ONNX upscaler (realesrgan/basicsr incompatible with Python 3.12)
 COPY patches/image_super_utils.py /app/hy3dpaint/utils/image_super_utils.py
 
-# VERIFY: bpy wrapper can be called via subprocess
-RUN /opt/bpy-env/bin/python /app/bpy_mesh_ops.py --help && echo "bpy_mesh_ops.py: OK"
-
-# VERIFY: Handler file exists and has correct syntax
-RUN python -m py_compile /app/handler.py && echo "handler.py: syntax OK"
-
-# VERIFY: ONNX upscaler can be imported
-RUN python -c "from onnx_upscaler import upscale_image; print('ONNX upscaler: OK')"
-
-# VERIFY: ONNX Runtime has CUDA provider (TensorRT skipped - causes init issues on some GPUs)
-RUN python -c "\
-import onnxruntime as ort; \
-providers = ort.get_available_providers(); \
-print(f'Available providers: {providers}'); \
-assert 'CUDAExecutionProvider' in providers, 'CUDA provider not available'; \
-print('CUDA provider: OK')"
-
-# VERIFY: Patched image_super_utils uses ONNX upscaler (not realesrgan)
-RUN python -c "\
-import sys; \
-sys.path.insert(0, '/app'); \
-sys.path.insert(0, '/app/hy3dpaint'); \
-from hy3dpaint.utils.image_super_utils import imageSuperNet; \
-print('image_super_utils (ONNX): OK')"
-
-# VERIFY: All imports in handler work
-RUN python -c "\
+# VERIFY: All critical imports and pipelines in a single layer
+RUN /opt/bpy-env/bin/python /app/bpy_mesh_ops.py --help > /dev/null && \
+    python -m py_compile /app/handler.py && \
+    python -c "\
 import sys; \
 sys.path.insert(0, '/app'); \
 sys.path.insert(0, '/app/hy3dgen'); \
-sys.path.insert(0, '/app/hy3dpaint'); \
-import runpod; \
-import torch; \
-import base64; \
-import tempfile; \
-print('Handler imports: OK')"
-
-# VERIFY: Mini-Fast shape pipeline can be imported (don't load weights, just import)
-RUN python -c "\
-import sys; \
-sys.path.insert(0, '/app'); \
-sys.path.insert(0, '/app/hy3dgen'); \
-from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline; \
-print('Mini-Fast shape pipeline import: OK')"
-
-# VERIFY: Omni shape pipeline can be imported (don't load weights, just import)
-RUN python -c "\
-import sys; \
-sys.path.insert(0, '/app'); \
 sys.path.insert(0, '/app/hy3dshape'); \
-from hy3dshape.pipelines import Hunyuan3DOmniSiTFlowMatchingPipeline; \
-print('Omni shape pipeline import: OK')" || echo "WARN: Omni pipeline import failed - check at runtime"
-
-# VERIFY: Paint pipeline can be imported
-RUN python -c "\
-import sys; \
-sys.path.insert(0, '/app'); \
 sys.path.insert(0, '/app/hy3dpaint'); \
+import runpod, torch, base64, tempfile; \
+from onnx_upscaler import upscale_image; \
+import onnxruntime as ort; \
+assert 'CUDAExecutionProvider' in ort.get_available_providers(); \
+from hy3dpaint.utils.image_super_utils import imageSuperNet; \
+from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline; \
 from hy3dpaint.textureGenPipeline import Hunyuan3DPaintPipeline, Hunyuan3DPaintConfig; \
-print('Paint pipeline import: OK')" || echo "WARN: Paint pipeline import failed - check at runtime"
+print('All imports OK')" && \
+    (python -c "\
+import sys; sys.path.insert(0, '/app'); sys.path.insert(0, '/app/hy3dshape'); \
+from hy3dshape.pipelines import Hunyuan3DOmniSiTFlowMatchingPipeline; \
+print('Omni pipeline OK')" || echo "WARN: Omni pipeline import failed - check at runtime")
 
 # =============================================================================
 # FINAL: Environment and entrypoint
@@ -339,22 +284,4 @@ ENV ENABLE_CACHE_CLEARING=0
 WORKDIR /app
 CMD ["python", "-u", "handler.py"]
 
-# =============================================================================
-# BUILD SUMMARY (printed at end of build)
-# =============================================================================
-RUN echo "=============================================" && \
-    echo "BUILD COMPLETE - Summary:" && \
-    echo "=============================================" && \
-    python --version && \
-    python -c "import torch; print(f'PyTorch: {torch.__version__}')" && \
-    python -c "import custom_rasterizer; print('custom_rasterizer: installed')" && \
-    python -c "import runpod; print(f'runpod: {runpod.__version__}')" && \
-    echo "" && \
-    echo "MODEL_BASE: /runpod-volume/models (Network Volume)" && \
-    echo "Models expected at runtime:" && \
-    echo "  - Hunyuan3D-Omni/      (~24GB) - Quality shape generation" && \
-    echo "  - Hunyuan3D-2mini/     (~7GB)  - Fast shape generation" && \
-    echo "  - Hunyuan3D-2.1/       (~7GB)  - PBR texture painting" && \
-    echo "" && \
-    echo "Upload models to Network Volume before starting endpoint." && \
-    echo "============================================="
+# Build summary already covered by verification step above
